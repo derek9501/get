@@ -7,7 +7,15 @@
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f8f9fa; margin: 0; padding: 20px; color: #333; }
     .container { max-width: 720px; margin: 0 auto; background: #fff; padding: 24px; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.08); }
-    h1 { font-size: 22px; margin-top: 0; color: #1a252f; }
+    .header-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+    h1 { font-size: 22px; margin: 0; color: #1a252f; }
+
+    /* 同步狀態提示橫幅 */
+    .sync-banner { padding: 10px 14px; border-radius: 8px; font-size: 13px; margin-bottom: 16px; display: none; align-items: center; justify-content: space-between; gap: 10px; }
+    .sync-banner.show { display: flex; }
+    .sync-syncing { background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; }
+    .sync-success { background: #dcfce7; color: #166534; border: 1px solid #22c55e; }
+    .sync-error { background: #fee2e2; color: #991b1b; border: 1px solid #ef4444; }
     
     /* 工具列與日期選擇 */
     .toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 20px; padding-bottom: 16px; border-bottom: 1px solid #eee; }
@@ -44,7 +52,15 @@
 <body>
 
   <div class="container">
-    <h1>CPBL 賽事</h1>
+    <div class="header-row">
+      <h1>CPBL 賽事</h1>
+      <button class="nav-btn" onclick="manualTriggerPrompt()">⚡ 立即更新賽程</button>
+    </div>
+
+    <!-- 非同步觸發與輪詢狀態橫幅 -->
+    <div id="sync-banner" class="sync-banner">
+      <span id="sync-text">準備中...</span>
+    </div>
     
     <div class="toolbar">
       <div class="date-control">
@@ -67,11 +83,25 @@
   <div id="toast" class="toast">已複製 API 網址！</div>
 
   <script>
+    // ==========================================
+    // 已自動代入你的 Cloudflare Worker 網址
+    // ==========================================
+    const WORKER_URL = 'https://cpbl-trigger.dereklin12345.workers.dev';
+    const CACHE_PREFIX = 'cpbl_schedule_cache_';
+    const PASS_STORAGE_KEY = 'cpbl_worker_passcode';
+
     let currentGamesData = [];
     let currentFilter = 'ALL';
-    // 保留原始的時間定義邏輯
-    const todayStr = new Date().toISOString().split('T')[0];
+    let pollTimer = null;
 
+    // 取得台灣時間今日日期字串 (YYYY-MM-DD)
+    function getTodayStr() {
+      const now = new Date();
+      const twTime = new Date(now.getTime() + (8 * 60 + now.getTimezoneOffset()) * 60000);
+      return twTime.toISOString().split('T')[0];
+    }
+
+    const todayStr = getTodayStr();
     const dateInput = document.getElementById('date-select');
     dateInput.value = todayStr;
     dateInput.addEventListener('change', () => loadDataForDate(dateInput.value));
@@ -104,30 +134,41 @@
       renderGames();
     }
 
+    // 讀取同網域靜態 JSON（不呼叫 api.github.com，並以 localStorage 作為離線備援）
     async function loadDataForDate(selectedDate) {
       const infoElem = document.getElementById('update-info');
       const listElem = document.getElementById('game-list');
       infoElem.innerText = '讀取賽事資料中...';
-      listElem.innerHTML = '';
 
-      // 讀取當天或歷史清單（統一在 schedule 資料夾中查詢）
-      const scheduleUrl = `./schedule/${selectedDate}.json`;
+      const scheduleUrl = `./schedule/${selectedDate}.json?t=${Date.now()}`;
+      const cacheKey = CACHE_PREFIX + selectedDate;
 
       try {
-        const res = await fetch(scheduleUrl + '?t=' + Date.now());
+        const res = await fetch(scheduleUrl, { cache: 'no-store' });
         if (!res.ok) throw new Error(`找不到 ${selectedDate} 的賽事紀錄`);
         
         const json = await res.json();
+        // 寫入 localStorage 離線備援快取
+        localStorage.setItem(cacheKey, JSON.stringify(json));
+        
         currentGamesData = json.Data?.Games || [];
         renderGames();
 
       } catch (err) {
-        infoElem.innerText = err.message;
-        listElem.innerHTML = `<div style="text-align:center; color:#888; padding:30px 0;">無賽事數據</div>`;
+        // 嘗試讀取 localStorage 離線快取
+        const cachedRaw = localStorage.getItem(cacheKey);
+        if (cachedRaw) {
+          const cachedJson = JSON.parse(cachedRaw);
+          currentGamesData = cachedJson.Data?.Games || [];
+          renderGames(true);
+        } else {
+          infoElem.innerText = err.message;
+          listElem.innerHTML = `<div style="text-align:center; color:#888; padding:30px 0;">無賽事數據</div>`;
+        }
       }
     }
 
-    function renderGames() {
+    function renderGames(isFromCache = false) {
       const infoElem = document.getElementById('update-info');
       const listElem = document.getElementById('game-list');
       const selectedDate = dateInput.value;
@@ -137,7 +178,8 @@
         return g.KindCode === currentFilter;
       });
 
-      infoElem.innerText = `日期: ${selectedDate} | 共有 ${filtered.length} 場符合條件的賽事`;
+      const cacheTag = isFromCache ? '（離線快取資料）' : '';
+      infoElem.innerText = `日期: ${selectedDate} | 共有 ${filtered.length} 場符合條件的賽事 ${cacheTag}`;
       listElem.innerHTML = '';
 
       if (filtered.length === 0) {
@@ -157,7 +199,6 @@
         const stadium = g.Field.Abbe || '未定';
         const status = g.GameStatus;
 
-        // 全數導向 history 資料夾
         const jsonRelativePath = `./history/${kindCode}/${year}/${gameSno}.json`;
         const jsonAbsoluteUrl = new URL(jsonRelativePath, window.location.href).href;
 
@@ -185,7 +226,124 @@
       });
     }
 
-    loadDataForDate(todayStr);
+    // ==========================================
+    // 自動網址觸發與背景輪詢機制
+    // ==========================================
+    function setSyncBanner(msg, type) {
+      const banner = document.getElementById('sync-banner');
+      const text = document.getElementById('sync-text');
+      banner.className = `sync-banner show sync-${type}`;
+      text.textContent = msg;
+    }
+
+    async function fetchLastSyncTime() {
+      try {
+        const res = await fetch(`./last_sync.json?t=${Date.now()}`, { cache: 'no-store' });
+        if (!res.ok) return '';
+        const data = await res.json();
+        return data.lastUpdated || '';
+      } catch {
+        return '';
+      }
+    }
+
+    async function triggerUpdateAction(passcode, targetDate = '') {
+      // 先取得觸發前的同步時間戳記，作為後續比對基準
+      const baselineTime = await fetchLastSyncTime();
+      setSyncBanner('正在透過安全中繼站派發 GitHub Actions 任務...', 'syncing');
+
+      try {
+        const reqUrl = new URL(WORKER_URL);
+        reqUrl.searchParams.set('pass', passcode);
+        if (targetDate) reqUrl.searchParams.set('date', targetDate);
+
+        const res = await fetch(reqUrl.toString());
+        const result = await res.json();
+
+        if (!res.ok || !result.ok) {
+          throw new Error(result.error || `HTTP ${res.status}`);
+        }
+
+        // 記憶通關密語於本機，方便日後直接點按鈕更新
+        localStorage.setItem(PASS_STORAGE_KEY, passcode);
+
+        // 啟動有限次數背景輪詢（等待 Actions 執行與 GitHub Pages 更新）
+        startPolling(baselineTime, targetDate || todayStr);
+
+      } catch (err) {
+        setSyncBanner(`觸發失敗：${err.message}`, 'error');
+      }
+    }
+
+    function startPolling(baselineTime, targetDate) {
+      if (pollTimer) clearInterval(pollTimer);
+
+      let attempts = 0;
+      const maxAttempts = 12;   // 最多輪詢 12 次
+      const intervalMs = 4000;  // 每 4 秒檢查一次（最長 48 秒）
+
+      setSyncBanner(`指令已送出！GitHub Actions 抓取中（0/${maxAttempts}）...`, 'syncing');
+
+      pollTimer = setInterval(async () => {
+        attempts++;
+        setSyncBanner(`背景等待資料同步與部署完成（${attempts}/${maxAttempts}）...`, 'syncing');
+
+        const latestTime = await fetchLastSyncTime();
+        // 比對靜態檔案 last_sync.json 時間戳記是否已推進
+        if (latestTime && latestTime !== baselineTime) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+          setSyncBanner('雲端賽程已更新並同步至最新狀態！', 'success');
+          dateInput.value = targetDate;
+          await loadDataForDate(targetDate);
+          return;
+        }
+
+        if (attempts >= maxAttempts) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+          setSyncBanner('已達輪詢上限（若資料無變動則不會觸發重新部署），已為您重新載入畫面。', 'success');
+          await loadDataForDate(targetDate);
+        }
+      }, intervalMs);
+    }
+
+    function manualTriggerPrompt() {
+      let savedPass = localStorage.getItem(PASS_STORAGE_KEY) || '';
+      if (!savedPass) {
+        savedPass = prompt('請輸入你的 Cloudflare Worker 通關密語（僅需輸入一次）：');
+        if (!savedPass) return;
+      }
+      triggerUpdateAction(savedPass.trim(), dateInput.value);
+    }
+
+    // 頁面載入時檢查是否帶有 ?trigger=update 網址參數
+    (async function init() {
+      const params = new URLSearchParams(window.location.search);
+      const trigger = params.get('trigger');
+      const pass = params.get('pass') || localStorage.getItem(PASS_STORAGE_KEY) || '';
+      const dateParam = params.get('date') || '';
+
+      if (dateParam && /^\d{4}-\d{2}-\d{2}$/.test(dateParam)) {
+        dateInput.value = dateParam;
+      }
+
+      // 先載入現有賽程畫面
+      await loadDataForDate(dateInput.value);
+
+      // 若網址指定自動觸發
+      if (trigger === 'update') {
+        // 立刻清除網址列上的 pass 與 trigger 參數，避免按 F5 重新整理重複觸發
+        const cleanUrl = window.location.pathname;
+        window.history.replaceState({}, document.title, cleanUrl);
+
+        if (!pass) {
+          setSyncBanner('網址缺少通關密語（pass 參數），無法自動執行更新。', 'error');
+          return;
+        }
+        await triggerUpdateAction(pass, dateParam);
+      }
+    })();
   </script>
 </body>
 </html>
